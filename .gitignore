@@ -1,0 +1,36 @@
+# Environment / secrets
+.env
+.env.*
+
+# Python virtual environment
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Pytest
+.pytest_cache/
+
+# Local database
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+
+# Local authentication/session testing
+cookies.txt
+cookies_before_logout.txt
+login_headers.txt
+login_response.html
+login.html
+
+# Logs
+*.log
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
