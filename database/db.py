@@ -1,7 +1,10 @@
 import json
+import re
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
+
+from ai.results import ALLOWED_EVENTS
 
 
 # =========================================================
@@ -75,6 +78,11 @@ def initialize_database():
                 timestamp TEXT NOT NULL
             )
             """
+        )
+
+        connection.execute(
+            "CREATE INDEX IF NOT EXISTS training_events_campaign_idx "
+            "ON training_events(campaign_id, id)"
         )
 
         # -------------------------------------------------
@@ -261,109 +269,116 @@ def get_campaigns():
 # TRAINING EVENTS
 # =========================================================
 
-def save_training_event(
-    campaign_id,
-    event_type,
-    timestamp=None
-):
-    """
-    Store a local training event.
-    """
+RECENT_EVENT_LIMIT = 100
+
+
+def _validate_campaign_id(campaign_id):
+    # Restrict identifiers to short, token-shaped local campaign IDs.
+    if not isinstance(campaign_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9_-]{1,128}", campaign_id
+    ):
+        raise ValueError("Invalid campaign ID")
+
+
+def save_training_event(campaign_id, event_type, timestamp=None):
+    """Record one allowlisted local event and return it only after commit."""
+    _validate_campaign_id(campaign_id)
+    if not isinstance(event_type, str) or event_type not in ALLOWED_EVENTS:
+        raise ValueError("Invalid event type")
 
     if timestamp is None:
-
-        timestamp = datetime.now(
-            timezone.utc
-        ).isoformat()
+        timestamp = datetime.now(timezone.utc).isoformat()
 
     connection = get_connection()
-
     try:
-
-        connection.execute(
+        cursor = connection.execute(
             """
-            INSERT INTO training_events (
-                campaign_id,
-                event,
-                timestamp
-            )
+            INSERT INTO training_events (campaign_id, event, timestamp)
             VALUES (?, ?, ?)
             """,
-            (
-                campaign_id,
-                event_type,
-                timestamp,
-            )
+            (campaign_id, event_type, timestamp),
         )
-
+        event = {
+            "id": cursor.lastrowid,
+            "campaign_id": campaign_id,
+            "event": event_type,
+            "timestamp": timestamp,
+        }
         connection.commit()
-
+        return event
     finally:
-
         connection.close()
 
 
-def get_training_events(
-    campaign_id=None
-):
-    """
-    Return training events.
+def get_training_events(campaign_id=None):
+    """Legacy full-history reader; web views use the bounded snapshot below."""
+    connection = get_connection()
+    try:
+        if campaign_id is not None:
+            _validate_campaign_id(campaign_id)
+            rows = connection.execute(
+                "SELECT id, campaign_id, event, timestamp FROM training_events "
+                "WHERE campaign_id = ? ORDER BY id ASC",
+                (campaign_id,),
+            ).fetchall()
+        else:
+            rows = connection.execute(
+                "SELECT id, campaign_id, event, timestamp FROM training_events "
+                "ORDER BY id ASC"
+            ).fetchall()
+        return [dict(row) for row in rows]
+    finally:
+        connection.close()
 
-    If campaign_id is supplied,
-    only events for that campaign
-    are returned.
+
+def get_training_snapshot(campaign_id=None):
+    """Read exact totals and bounded recent events from one SQLite snapshot.
+
+    When campaign_id is supplied, both queries use that same filter.
+    Unknown event types in older databases are excluded. The returned events
+    are in insertion order for compatibility with the dashboard's recent list.
     """
+    if campaign_id is not None:
+        _validate_campaign_id(campaign_id)
+
+    allowed_events = tuple(sorted(ALLOWED_EVENTS))
+    filters = "event IN (" + ", ".join("?" for _ in allowed_events) + ")"
+    parameters = allowed_events
+    if campaign_id is not None:
+        filters += " AND campaign_id = ?"
+        parameters += (campaign_id,)
 
     connection = get_connection()
-
     try:
+        # A read transaction ensures counts and recent rows are from the same
+        # committed state even when another connection records new events.
+        connection.execute("BEGIN")
+        counts = connection.execute(
+            f"SELECT event, COUNT(*) AS count FROM training_events "
+            f"WHERE {filters} GROUP BY event",
+            parameters,
+        ).fetchall()
+        rows = connection.execute(
+            f"SELECT id, campaign_id, event, timestamp FROM training_events "
+            f"WHERE {filters} ORDER BY id DESC LIMIT ?",
+            parameters + (RECENT_EVENT_LIMIT,),
+        ).fetchall()
+        metrics = dict.fromkeys(allowed_events, 0)
+        for row in counts:
+            metrics[row["event"]] = row["count"]
 
-        if campaign_id:
-
-            rows = connection.execute(
-                """
-                SELECT
-                    id,
-                    campaign_id,
-                    event,
-                    timestamp
-                FROM training_events
-                WHERE campaign_id = ?
-                ORDER BY id ASC
-                """,
-                (campaign_id,)
-            ).fetchall()
-
-        else:
-
-            rows = connection.execute(
-                """
-                SELECT
-                    id,
-                    campaign_id,
-                    event,
-                    timestamp
-                FROM training_events
-                ORDER BY id ASC
-                """
-            ).fetchall()
-
-        return [
-            {
-                "id": row["id"],
-                "campaign_id":
-                    row["campaign_id"],
-                "event":
-                    row["event"],
-                "timestamp":
-                    row["timestamp"],
-            }
-            for row in rows
-        ]
-
+        total = sum(metrics.values())
+        return {
+            "metrics": metrics,
+            "events": [dict(row) for row in reversed(rows)],
+            "event_count": total,
+            "events_limit": RECENT_EVENT_LIMIT,
+            "events_truncated": total > len(rows),
+        }
     finally:
-
         connection.close()
+
+
 # =========================================================
 
 # PHASE 15 — USER AUTHENTICATION

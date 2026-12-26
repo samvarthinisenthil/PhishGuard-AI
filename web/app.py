@@ -1,5 +1,6 @@
 from flask import Flask, render_template, jsonify, request, session, redirect, url_for
 import os
+import sqlite3
 from dotenv import load_dotenv
 from functools import wraps
 from flask_talisman import Talisman
@@ -9,10 +10,9 @@ from database.db import (
     get_campaign as get_campaign_from_db,
     get_campaigns,
     save_training_event,
-    get_training_events,
+    get_training_snapshot,
     authenticate_user,
 )
-from ai.results import ResultCollector
 from ai.analyzer import AwarenessAnalyzer
 from ai.campaign import CampaignBuilder
 from ai.scenario_generator import generate_scenario
@@ -65,15 +65,12 @@ def csrf_token():
 # Local dashboard data
 # ---------------------------------------------------------
 
-collector = ResultCollector()
 analyzer = AwarenessAnalyzer()
 
 campaign_builder = CampaignBuilder()
 llm_client = MockLLMClient()
 
-# Phase 11 temporary in-memory campaign storage.
-# Database will be introduced in Phase 14.
-campaigns = {}
+# Campaign records are accessed through the separate /api/campaigns endpoint.
 # ---------------------------------------------------------
 
 # PHASE 15 — LOGIN
@@ -476,34 +473,37 @@ def login():
     )
 
 
-def build_dashboard_data():
-    """
-    Build dashboard metrics from the local ResultCollector.
-
-    This dashboard only displays security-awareness training
-    metrics. It does not send emails or collect credentials.
-    """
-
-    metrics = collector.get_metrics()
-
-    analysis = analyzer.analyze(metrics)
-
+def _training_analytics(campaign_id=None):
+    """Both analytics views use the same committed event snapshot."""
+    snapshot = get_training_snapshot(campaign_id)
+    analysis = analyzer.analyze(snapshot["metrics"])
     return {
-        "status": "online",
-        "service": "AI Phishing Simulator",
-
-        "metrics": metrics,
-
+        **snapshot,
         "awareness": {
             "score": analysis["awareness_score"],
             "risk_level": analysis["risk_level"],
             "recommendation": analysis["recommendation"],
         },
-
-        "events": collector.get_events(),
-
-        "campaigns": list(campaigns.values()),
     }
+
+
+def build_dashboard_data():
+    return {
+        "status": "online",
+        "service": "AI Phishing Simulator",
+        **_training_analytics(),
+        # Legacy field; the existing campaign list endpoint remains canonical.
+        "campaigns": [],
+    }
+
+
+def _storage_unavailable():
+    # Don't expose database paths or errors, and don't claim an uncommitted
+    # event has been recorded. The client can retry after storage recovers.
+    return jsonify({
+        "status": "error",
+        "message": "Training data storage is temporarily unavailable",
+    }), 503
 
 
 # ---------------------------------------------------------
@@ -554,7 +554,10 @@ def health():
 @app.route("/api/dashboard")
 @login_required
 def dashboard_api():
-    return jsonify(build_dashboard_data())
+    try:
+        return jsonify(build_dashboard_data())
+    except sqlite3.Error:
+        return _storage_unavailable()
 
 
 # ---------------------------------------------------------
@@ -580,29 +583,20 @@ def record_event(event_type):
     )
 
     try:
-
-        event = collector.record_event(
-            campaign_id,
-            event_type
-        )
-
-        save_training_event(
-            campaign_id,
-            event_type,
-            event["timestamp"]
-        )
-
+        event = save_training_event(campaign_id, event_type)
         return jsonify({
             "status": "success",
-            "event": event
+            "event": event,
         })
-
     except ValueError as error:
-
         return jsonify({
             "status": "error",
-            "message": str(error)
+            "message": str(error),
         }), 400
+    except sqlite3.Error:
+        return _storage_unavailable()
+
+
 # ---------------------------------------------------------
 # Create Campaign
 # ---------------------------------------------------------
@@ -760,36 +754,19 @@ def get_campaign(campaign_id):
 @app.route("/api/campaign/<campaign_id>/results")
 @login_required
 def campaign_results(campaign_id):
-    campaign_events = get_training_events(campaign_id)
-
-    metrics = {
-        "delivered": 0,
-        "opened": 0,
-        "reported": 0,
-        "training_completed": 0,
-        "training_page_visited": 0,
-    }
-
-    for event in campaign_events:
-
-        event_type = event.get("event")
-
-        if event_type in metrics:
-            metrics[event_type] += 1
-
-    analysis = analyzer.analyze(metrics)
-
-    return jsonify({
-        "status": "success",
-        "campaign_id": campaign_id,
-        "metrics": metrics,
-        "awareness": {
-            "score": analysis["awareness_score"],
-            "risk_level": analysis["risk_level"],
-            "recommendation": analysis["recommendation"],
-        },
-        "events": campaign_events,
-    })
+    try:
+        return jsonify({
+            "status": "success",
+            "campaign_id": campaign_id,
+            **_training_analytics(campaign_id),
+        })
+    except ValueError as error:
+        return jsonify({
+            "status": "error",
+            "message": str(error),
+        }), 400
+    except sqlite3.Error:
+        return _storage_unavailable()
 
 
 if __name__ == "__main__":
